@@ -1,0 +1,16 @@
+.env
+.env.*
+!.env.example
+node_modules
+work
+outputs
+generated_images
+.DS_Store
+.next/
+dist/
+next-env.d.ts
+*.tsbuildinfo
+coverage/
+*.log
+*.pem
+*.key

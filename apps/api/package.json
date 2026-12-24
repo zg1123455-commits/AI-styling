@@ -1,0 +1,19 @@
+{
+  "name": "@lookmuse/api",
+  "private": true,
+  "scripts": {
+    "dev": "node --env-file-if-exists=../../.env --watch --import tsx src/main.ts",
+    "start": "node --env-file-if-exists=../../.env dist/apps/api/src/main.js",
+    "build": "tsc"
+  },
+  "dependencies": {
+    "@nestjs/common": "^11",
+    "@nestjs/core": "^11",
+    "@nestjs/platform-express": "^11",
+    "express": "^5",
+    "reflect-metadata": "^0.2",
+    "rxjs": "^7",
+    "@prisma/client": "^6.19",
+    "bullmq": "^5"
+  }
+}

@@ -1,0 +1,42 @@
+{
+  "name": "lookmuse",
+  "private": true,
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=22.14"
+  },
+  "scripts": {
+    "dev": "concurrently -k \"npm run dev -w @lookmuse/api\" \"npm run dev -w @lookmuse/web\"",
+    "start": "concurrently -k \"npm start -w @lookmuse/api\" \"npm start -w @lookmuse/web\"",
+    "build": "npm run build -w @lookmuse/api && npm run build -w @lookmuse/web",
+    "test": "node --import tsx --test tests/*.test.*",
+    "check": "tsc --noEmit -p apps/api && tsc --noEmit -p apps/web",
+    "db:deploy": "prisma migrate deploy --schema apps/api/prisma/schema.prisma",
+    "db:generate": "prisma generate --schema apps/api/prisma/schema.prisma",
+    "postinstall": "npm run db:generate",
+    "lint": "eslint . --max-warnings=0",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "verify": "npm run format:check && npm run lint && npm run check && npm test && npm run build"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@testing-library/react": "^16",
+    "@types/express": "^5",
+    "@types/node": "^22",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "concurrently": "^9",
+    "eslint": "^10.17.0",
+    "globals": "^16.5.0",
+    "jsdom": "^26",
+    "prettier": "^3",
+    "prisma": "^6.19",
+    "tsx": "^4",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.77.0"
+  }
+}
