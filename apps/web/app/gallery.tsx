@@ -3,6 +3,9 @@ const icons = {
   arrow: "M4 12h16m-6-6 6 6-6 6",
   lock: "M7 10V7a5 5 0 0 1 10 0v3M6 10h12q2 0 2 2v8H4v-8q0-2 2-2M12 14v2",
   compare: "M12 2v20M9 5H4v14h5m6-14h5v14h-5",
+  swap: "M3 8h17l-4-4m5 12H4l4 4",
+  frame: "M3 9V4h5m8 0h5v5m0 6v5h-5m-8 0H3v-5M8 12h8m-4-4v8",
+  check: "m4 13 5 5L20 6",
   back: "M20 12H4m6-6-6 6 6 6",
 };
 import { useState } from "react";
@@ -23,8 +26,6 @@ export const demoPairs = [
   "13",
   "14",
 ];
-export const title = (k: string) =>
-  looks[+k[0] - 1].name + " · " + looks[+k[1] - 1].hair;
 export function Icon({ name }: { name: keyof typeof icons }) {
   return (
     <svg
@@ -98,9 +99,9 @@ export function Landing({
           找到你的<em>妆发风格</em>
         </h1>
         <p>
-          根据你的脸型与五官，试试四套妆发。
+          从日常通勤到舞台演出，按你的五官定制造型。
           <br />
-          自由搭配喜欢的细节，再跟着步骤亲手完成。
+          换一款妆，试一种发型，找到喜欢的搭配。
         </p>
         <div className="actions">
           <button className="primary" onClick={upload}>

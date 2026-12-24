@@ -1,3 +1,4 @@
+import { inspect, manualFrame, type Frame } from "./photo-framing";
 // Local only. Redrawing the decoded image flattens orientation and drops EXIF/GPS.
 const LIMIT = 20 * 1024 * 1024;
 const EDGE = 1536;
@@ -49,41 +50,17 @@ async function decode(blob: Blob, type: string) {
   }
 }
 
-function exposure(
-  ctx: CanvasRenderingContext2D,
-  width: number,
-  height: number,
-) {
-  // Sample the center, reducing the effect of a bright or dark backdrop.
-  const w = Math.ceil(width / 2),
-    h = Math.ceil(height / 2);
-  const pixels = ctx.getImageData(
-    Math.floor(width / 4),
-    Math.floor(height / 4),
-    w,
-    h,
-  ).data;
-  let light = 0;
-  const step = Math.max(1, Math.floor(Math.sqrt((w * h) / 4096)));
-  let count = 0;
-  for (let y = 0; y < h; y += step) {
-    for (let x = 0; x < w; x += step) {
-      const i = (y * w + x) * 4;
-      light +=
-        0.213 * pixels[i] + 0.715 * pixels[i + 1] + 0.072 * pixels[i + 2];
-      count++;
-    }
-  }
-  return light / count;
-}
+type Source = HTMLImageElement | ImageBitmap;
 
-export async function preparePhoto(file: Blob) {
+async function withImage<T>(
+  file: Blob,
+  process: (source: Source, width: number, height: number) => Promise<T>,
+) {
   const type = await format(file);
   const src = await decode(
     file.type === type ? file : file.slice(0, file.size, type),
     type,
   );
-  let canvas;
   try {
     const w = "naturalWidth" in src ? src.naturalWidth : src.width,
       h = "naturalHeight" in src ? src.naturalHeight : src.height;
@@ -91,34 +68,132 @@ export async function preparePhoto(file: Blob) {
     if (w * h > 64e6) throw Error("照片分辨率过高，请缩小至 6400 万像素以内。");
     if (Math.min(w, h) < 128 || Math.max(w, h) / Math.min(w, h) > 4)
       throw Error("照片过小或过窄，请使用完整的正面自拍。");
-    const warnings = [];
-    if (Math.min(w, h) < 512)
-      warnings.push("照片分辨率偏低，建议换用更清晰的原图。");
-    const scale = Math.min(1, EDGE / Math.max(w, h));
-    canvas = document.createElement("canvas");
-    canvas.width = Math.round(w * scale);
-    canvas.height = Math.round(h * scale);
-    const ctx = canvas.getContext("2d", { alpha: false });
-    if (!ctx) throw Error("设备暂时无法处理照片，请关闭其他页面后重试。");
-    ctx.fillStyle = "#fff";
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.imageSmoothingQuality = "high";
-    ctx.drawImage(src, 0, 0, canvas.width, canvas.height);
-    const value = exposure(ctx, canvas.width, canvas.height);
-    if (value < 45) warnings.push("画面偏暗，建议面向窗户补光后重拍。");
-    if (value > 225) warnings.push("画面偏亮，建议避开直射光后重拍。");
-    let image = canvas.toDataURL("image/jpeg", 0.89);
-    if (image.length > 3_000_000) image = canvas.toDataURL("image/jpeg", 0.77);
-    if (!image.startsWith("data:image/jpeg;base64,"))
-      throw Error("照片转换失败，请换一张较小的照片。");
-    return { image, warnings };
+    return await process(src, w, h);
   } catch (err) {
     if (err instanceof Error && /[\u4e00-\u9fff]/.test(err.message)) throw err;
     throw Error("照片处理失败，请换一张较小的照片。", { cause: err });
   } finally {
     if ("close" in src) src.close();
-    if (canvas) canvas.width = canvas.height = 0;
   }
+}
+
+function localBlob(dataUrl: string) {
+  const match = /^data:(image\/(?:jpeg|webp|png));base64,/.exec(dataUrl);
+  if (!match || dataUrl.length > Math.ceil(LIMIT / 3) * 4 + 64)
+    throw Error("无法读取这张照片。");
+  try {
+    const raw = atob(dataUrl.slice(match[0].length));
+    const bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+    return new Blob([bytes], { type: match[1] });
+  } catch (cause) {
+    throw Error("照片编码无效。", { cause });
+  }
+}
+
+function jpeg(canvas: HTMLCanvasElement) {
+  for (const quality of [0.89, 0.77, 0.62]) {
+    const image = canvas.toDataURL("image/jpeg", quality);
+    if (!image.startsWith("data:image/jpeg;base64,")) break;
+    if (image.length <= 3000000) return image;
+  }
+  throw Error("照片转换失败，请换一张较小的照片。");
+}
+
+function draw(src: Source, w: number, h: number, frame?: Frame) {
+  const canvas = document.createElement("canvas");
+  const cw = frame?.width ?? w,
+    ch = frame?.height ?? h;
+  if (Math.round(Math.min(cw, ch)) < 128)
+    throw Error("裁切后的照片太小，请降低放大倍数或换用更清晰的照片。");
+  const scale = Math.min(1, EDGE / Math.max(cw, ch));
+  canvas.width = Math.round(cw * scale);
+  canvas.height = Math.round(ch * scale);
+  const ctx = canvas.getContext("2d", { alpha: false });
+  if (!ctx) throw Error("设备暂时无法处理照片，请关闭其他页面后重试。");
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.imageSmoothingQuality = "high";
+  if (frame) {
+    ctx.translate(canvas.width / 2, canvas.height / 2);
+    ctx.scale(canvas.width / cw, canvas.height / ch);
+    ctx.rotate(frame.angle);
+    ctx.drawImage(src, -frame.x, -frame.y, w, h);
+  } else ctx.drawImage(src, 0, 0, canvas.width, canvas.height);
+  return { canvas, ctx };
+}
+
+function render(src: Source, w: number, h: number, frame?: Frame) {
+  const { canvas } = draw(src, w, h, frame);
+  try {
+    return jpeg(canvas);
+  } finally {
+    canvas.width = canvas.height = 0;
+  }
+}
+
+export async function reframePhoto(
+  image: string,
+  angle: number,
+  zoom: number,
+  offsetX: number,
+  offsetY: number,
+): Promise<string> {
+  return withImage(localBlob(image), async (src, w, h) =>
+    render(src, w, h, manualFrame(w, h, angle, zoom, offsetX, offsetY)),
+  );
+}
+
+export async function checkCrop(image: string) {
+  return withImage(localBlob(image), async (src, w, h) => {
+    const { canvas, ctx } = draw(src, w, h);
+    const quality = { multiple: false, warnings: [] as string[] };
+    try {
+      await inspect(canvas, ctx, quality.warnings, quality);
+      return quality;
+    } finally {
+      canvas.width = canvas.height = 0;
+    }
+  });
+}
+
+export async function compressReference(dataUrl: string): Promise<string> {
+  return withImage(localBlob(dataUrl), async (src, w, h) => render(src, w, h));
+}
+
+export async function preparePhoto(file: Blob): Promise<{
+  image: string;
+  warnings: string[];
+  multiple: boolean;
+  framed?: string;
+}> {
+  return withImage(file, async (src, w, h) => {
+    const warnings: string[] = [];
+    if (Math.min(w, h) < 512)
+      warnings.push("照片分辨率偏低，建议换用更清晰的原图。");
+    const { canvas, ctx } = draw(src, w, h);
+    try {
+      const quality = { multiple: false };
+      const frame = await inspect(canvas, ctx, warnings, quality);
+      const image = jpeg(canvas);
+      if (!frame) return { image, warnings, ...quality };
+      // Apply the preview transform directly to the full-resolution source.
+      const sx = w / canvas.width,
+        sy = h / canvas.height;
+      if (Math.min(frame.width * sx, frame.height * sy) < 128)
+        return { image, warnings, ...quality };
+      const framed = render(src, w, h, {
+        angle: frame.angle,
+        x: frame.x * sx,
+        y: frame.y * sy,
+        width: frame.width * sx,
+        height: frame.height * sy,
+      });
+      return { image, warnings, framed, ...quality };
+    } finally {
+      canvas.width = canvas.height = 0;
+    }
+  });
 }
 
 export async function savePhoto(dataURL: string, filename = "LookMuse.jpg") {

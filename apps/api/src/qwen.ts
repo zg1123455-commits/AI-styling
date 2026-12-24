@@ -1,6 +1,6 @@
-import { buildPrompt } from "./styles";
+import { buildPrompt, buildPortraitPrompt } from "./styles";
 import { Problem, validImage, MB, mimeOf, readLimited } from "./http";
-import type { Edit } from "../../../packages/shared/contracts";
+import type { Edit, Photo } from "../../../packages/shared/contracts";
 const endpoint =
   "https://cn-beijing.maas.qianwenaiapi.com/api/v1/services/aigc/multimodal-generation/generation";
 function failure(status: number, code: string) {
@@ -22,7 +22,27 @@ export async function edit(
   call: typeof fetch,
   signal: AbortSignal,
 ): Promise<string> {
-  const text = buildPrompt(options);
+  const images = options.reference ? [image, options.reference] : [image];
+  return render(images, buildPrompt(options), key, call, signal);
+}
+
+export async function optimize(
+  photo: Photo,
+  key: string,
+  call: typeof fetch,
+  signal: AbortSignal,
+): Promise<string> {
+  return render([photo.image], buildPortraitPrompt(photo), key, call, signal);
+}
+
+async function render(
+  images: string[],
+  text: string,
+  key: string,
+  call: typeof fetch,
+  signal: AbortSignal,
+): Promise<string> {
+  const contentParts = [...images.map((image) => ({ image })), { text }];
   const response = await call(endpoint, {
     method: "POST",
     signal,
@@ -33,7 +53,7 @@ export async function edit(
     },
     body: JSON.stringify({
       model: "qwen-image-3.0",
-      input: { messages: [{ role: "user", content: [{ image }, { text }] }] },
+      input: { messages: [{ role: "user", content: contentParts }] },
       parameters: { n: 1, prompt_extend: true, response_format: "b64_json" },
     }),
   });

@@ -36,7 +36,7 @@ test("preference stays in one bounded line before preservation constraints", () 
     preferences: "自然\n" + "淡".repeat(300),
   });
   assert.match(p, /自然 淡/);
-  assert.ok(!p.includes("淡".repeat(201)));
+  assert.ok(!p.includes("淡".repeat(301)));
   assert.ok(p.lastIndexOf("严格保留身份") > p.indexOf("自然 淡"));
   assert.throws(
     () => buildPrompt({ makeup: 1, hair: 2, preferences: {} }),

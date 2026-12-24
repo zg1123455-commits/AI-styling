@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { defaultBrief } from "../packages/shared/contracts";
 import { createApp } from "../apps/api/src/app";
 const image =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aY5kAAAAASUVORK5CYII=";
@@ -133,8 +134,27 @@ const profile = {
   face: "轮廓",
   features: "眉眼",
   hair: "发长",
-  makeupTips: ["妆甲", "妆乙", "妆丙", "妆丁"],
-  hairTips: ["发甲", "发乙", "发丙", "发丁"],
+  details: [
+    "额头",
+    "颧骨与下颌",
+    "眉毛",
+    "眼睛",
+    "睫毛",
+    "鼻子",
+    "嘴唇",
+    "肤色与光线",
+  ].map((label) => ({ label, value: "光线不足", confidence: "无法判断" })),
+  plans: [..."甲乙丙丁戊己庚辛壬癸子丑"].map((id) => ({
+    name: "造型" + id,
+    reason: "适配轮廓",
+    makeup: "妆" + id,
+    hair: "发" + id,
+    makeupSteps: ["轻扫"],
+    hairSteps: ["梳顺"],
+    minutes: 10,
+    difficulty: "简单",
+    colors: ["杏色"],
+  })),
 };
 const analyze = (get) =>
   get("/api/analyze", {
@@ -186,7 +206,7 @@ test("缺少密钥、残缺 JSON、异常权限、篡改分析都不出图", asy
   assert.equal((await analyze(missing.get)).status, 503);
   const bad = await sandbox(
     t,
-    () => answer({ ...profile, hairTips: [] }),
+    () => answer({ ...profile, plans: [] }),
     "q",
     2000,
     "vision-test",
@@ -238,4 +258,187 @@ test("用量事件仅记录元数据，拒绝无效请求且不记为模型调�
   ]);
   assert.equal(events[0].operation, "edit");
   assert.equal(events[0].status, 200);
+});
+
+const request = (get, path, body) =>
+  get("/api/" + path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+
+test("场景与限制进入分析，换批排除同名项，保持 8 至 12 个不同方案", async (t) => {
+  let body;
+  const { get } = await sandbox(
+    t,
+    (_, opts) => {
+      body = JSON.parse(opts.body);
+      return answer(profile);
+    },
+    "",
+    2000,
+    "vision-test",
+  );
+  const brief = {
+    ...defaultBrief,
+    scene: "舞台演出 / 考级",
+    vibes: ["自然清新"],
+    limits: ["保留眼镜"],
+    audience: "儿童",
+    guardian: true,
+  };
+  const photo = {
+    image,
+    brief,
+    preferences: "舞蹈比赛",
+    exclude: ["造型甲", "造型乙"],
+  };
+  const response = await request(get, "analyze", photo);
+  const data = await response.json();
+  assert.equal(data.profile.plans.length, 10);
+  assert.equal(data.profile.plans[0].name, "造型丙");
+  const rules = body.messages[0].content;
+  for (const expected of [
+    "舞台演出 / 考级",
+    "自然清新",
+    "保留眼镜",
+    "未成年人",
+    "睫毛",
+    "无法判断",
+  ])
+    assert.ok(rules.includes(expected));
+  const text = body.messages[1].content[1].text;
+  assert.ok(text.includes("舞蹈比赛") && text.includes("造型甲"));
+  const exhausted = await request(get, "analyze", {
+    ...photo,
+    exclude: profile.plans.map((p) => p.name),
+  });
+  assert.equal(exhausted.status, 502);
+});
+
+test("动态混搭支持两位编号，确认人像只作为第二张参考图，单项锁定不会发送另一项", async (t) => {
+  const received = [];
+  const { post } = await sandbox(t, (_, opts) => {
+    received.push(JSON.parse(opts.body).input.messages[0].content);
+    return success(image);
+  });
+  const reference = "data:image/jpeg;base64,/9j/AA==";
+  const brief = { ...defaultBrief, mode: "smart", scene: "通勤" };
+  const params = { ...edit, brief, profile, makeup: 12, hair: 10, reference };
+  assert.equal((await post(params)).status, 200);
+  const [first, second, { text }] = received[0];
+  assert.deepEqual(first, { image });
+  assert.deepEqual(second, { image: reference });
+  assert.match(text, /妆丑/);
+  assert.match(text, /发癸/);
+  assert.match(text, /通勤/);
+  assert.doesNotMatch(text, /发丑|妆癸|光线不足/);
+  for (const [scope, keep, omit] of [
+    ["只换发型", "发癸", "妆丑"],
+    ["只换妆容", "妆丑", "发癸"],
+  ]) {
+    assert.equal(
+      (await post({ ...params, brief: { ...brief, scope } })).status,
+      200,
+    );
+    const prompt = received.at(-1)[2].text;
+    assert.ok(prompt.includes(keep) && !prompt.includes(omit));
+  }
+});
+
+test("优化需显式选择，智能模式与写真模式分别保护人物特征和服装", async (t) => {
+  const prompts = [];
+  const { get } = await sandbox(t, (_, opts) => {
+    const content = JSON.parse(opts.body).input.messages[0].content;
+    assert.equal(content.length, 2);
+    assert.equal(content[0].image, image);
+    prompts.push(content[1].text);
+    return success(image);
+  });
+  assert.equal(
+    (await request(get, "optimize", { image, brief: defaultBrief })).status,
+    400,
+  );
+  for (const mode of ["smart", "studio"]) {
+    const brief = { ...defaultBrief, mode, limits: ["保留服装"] };
+    const r = await request(get, "optimize", {
+      image,
+      brief,
+      preferences: "不应发送",
+    });
+    assert.deepEqual(await r.json(), { image });
+  }
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[0], /智能优化/);
+  assert.match(prompts[1], /专业写真/);
+  for (const prompt of prompts) {
+    assert.match(prompt, /严格保留身份/);
+    assert.match(prompt, /必须保留原有服装/);
+    assert.doesNotMatch(prompt, /不应发送/);
+  }
+});
+
+test("无效授权、伪造选项、越界编号、分析结构或参考图在模型调用前拒绝", async (t) => {
+  let calls = 0;
+  const { post, get } = await sandbox(
+    t,
+    () => {
+      calls++;
+      return success(image);
+    },
+    "key",
+    2000,
+    "vision",
+  );
+  for (const invalid of [
+    { audience: "儿童" },
+    { audience: "青少年", guardian: "true" },
+    { scene: "未知" },
+    { scope: "自定义" },
+    { limits: ["不染发", "不染发"] },
+    { vibes: ["干练利落", "自然清新", "温柔甜美", "活力元气"] },
+  ]) {
+    const photo = { image, brief: { ...defaultBrief, ...invalid } };
+    assert.equal((await request(get, "analyze", photo)).status, 400);
+    assert.equal((await post({ ...edit, ...photo })).status, 400);
+  }
+  for (const corrupted of [
+    { profile, makeup: 13 },
+    { brief: { ...defaultBrief, mode: "smart" } },
+    { brief: { ...defaultBrief, mode: "studio" } },
+    { brief: { ...defaultBrief, audience: "儿童", guardian: true } },
+    { brief: { ...defaultBrief, audience: "青少年", guardian: true } },
+    {
+      profile: {
+        ...profile,
+        plans: [profile.plans[1], ...profile.plans.slice(1)],
+      },
+    },
+    { profile: { ...profile, plans: profile.plans.slice(0, 7) } },
+    { profile: { ...profile, details: profile.details.slice(1) } },
+    {
+      profile: {
+        ...profile,
+        plans: profile.plans.map((p) => ({ ...p, minutes: 1000 })),
+      },
+    },
+    {
+      profile: {
+        ...profile,
+        plans: profile.plans.map((p) => ({ ...p, name: "重复" })),
+      },
+    },
+    {
+      reference: "https://example.org/file.png",
+      brief: { ...defaultBrief, mode: "smart" },
+    },
+    { reference: image, brief: defaultBrief },
+  ])
+    assert.equal((await post({ ...edit, ...corrupted })).status, 400);
+  assert.equal(
+    (await request(get, "analyze", { image, exclude: Array(49).fill("a") }))
+      .status,
+    400,
+  );
+  assert.equal(calls, 0);
 });

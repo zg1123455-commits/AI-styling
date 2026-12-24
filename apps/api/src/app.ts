@@ -13,13 +13,13 @@ import { json, type Request, type Response, type NextFunction } from "express";
 import { parseInput } from "./input";
 import { Problem } from "./http";
 import { analyze } from "./deepseek";
-import { edit } from "./qwen";
+import { edit, optimize } from "./qwen";
 import type { Status } from "../../../packages/shared/contracts";
 import { randomUUID } from "node:crypto";
 
 export type UsageEvent = {
   id: string;
-  operation: "edit" | "analyze";
+  operation: "edit" | "analyze" | "optimize";
   status: number;
   durationMs: number;
   createdAt: Date;
@@ -43,12 +43,26 @@ class StudioController {
       analysisConfigured: !!this.config.visionKey,
     };
   }
-  @Post(["edit", "analyze"])
-  async run(@Req() req: Request, @Res() res: Response) {
-    const analyzing = req.path
-      .toLowerCase()
-      .replace(/\/$/, "")
-      .endsWith("/analyze");
+
+  @Post("edit")
+  editLook(@Req() req: Request, @Res() res: Response) {
+    return this.run("edit", req, res);
+  }
+  @Post("analyze")
+  analyzePhoto(@Req() req: Request, @Res() res: Response) {
+    return this.run("analyze", req, res);
+  }
+  @Post("optimize")
+  optimizePhoto(@Req() req: Request, @Res() res: Response) {
+    return this.run("optimize", req, res);
+  }
+
+  private async run(
+    operation: UsageEvent["operation"],
+    req: Request,
+    res: Response,
+  ) {
+    const analyzing = operation === "analyze";
     const { call = fetch, timeoutMs = 180000, record } = this.config;
     const key = analyzing ? this.config.visionKey : this.config.key;
     try {
@@ -59,7 +73,12 @@ class StudioController {
             ? "尚未配置 DeepSeek 密钥。"
             : "尚未配置千问密钥，请使用示例体验。",
         );
-      const params = parseInput(req.body, analyzing);
+      const params = parseInput(req.body, operation !== "edit");
+      if (
+        operation === "optimize" &&
+        (!params.brief || params.brief.mode === "original")
+      )
+        throw new Problem(400, "请选择智能优化或专业写真。");
       const now = Date.now();
       this.recent = this.recent.filter((t) => now - t < 60000);
       if (this.active >= 4 || this.recent.length >= 24)
@@ -75,7 +94,11 @@ class StudioController {
         const result =
           "makeup" in params
             ? { image: await edit(params, key, call, controller.signal) }
-            : { profile: await analyze(params, key, call, controller.signal) };
+            : operation === "optimize"
+              ? { image: await optimize(params, key, call, controller.signal) }
+              : {
+                  profile: await analyze(params, key, call, controller.signal),
+                };
         res.status(200).json(result);
       } catch (e) {
         const error = controller.signal.aborted
@@ -91,7 +114,7 @@ class StudioController {
         this.active--;
         void record?.({
           id: randomUUID(),
-          operation: analyzing ? "analyze" : "edit",
+          operation,
           status,
           durationMs: Date.now() - now,
           createdAt: new Date(now),
@@ -116,7 +139,8 @@ export async function createApp(config: Config) {
     },
     { bodyParser: false, logger: false, abortOnError: false },
   );
-  const parser = json({ limit: "7mb", inflate: false });
+  const editParser = json({ limit: "14mb", inflate: false });
+  const singleParser = json({ limit: "7mb", inflate: false });
   app.use((req: Request, res: Response, next: NextFunction) => {
     res.set({
       "Cache-Control": "no-store",
@@ -137,6 +161,9 @@ export async function createApp(config: Config) {
       return res.status(403).json({ error: "请从本站发起请求。" });
     if (!req.is("application/json"))
       return res.status(415).json({ error: "请求必须为 JSON。" });
+    const parser = /^\/api\/edit\/?$/i.test(req.path)
+      ? editParser
+      : singleParser;
     parser(req, res, (err?: { status: number }) => {
       if (err)
         return res.status(err.status || 400).json({

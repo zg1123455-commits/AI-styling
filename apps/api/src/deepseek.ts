@@ -2,7 +2,7 @@ import { visionRequest, validateProfile } from "./vision";
 import { Problem, readLimited } from "./http";
 import type { Photo } from "../../../packages/shared/contracts";
 export async function analyze(
-  { image, preferences }: Photo,
+  photo: Photo,
   key: string,
   call: typeof fetch,
   signal: AbortSignal,
@@ -15,7 +15,7 @@ export async function analyze(
       "Content-Type": "application/json",
       Authorization: "Bearer " + key,
     },
-    body: JSON.stringify(visionRequest(image, preferences)),
+    body: JSON.stringify(visionRequest(photo)),
   });
   if (!res.ok) {
     await res.body?.cancel();
@@ -30,7 +30,9 @@ export async function analyze(
   const raw = await readLimited(res.body, 512 * 1024, bad);
   try {
     const data = JSON.parse(raw.toString());
-    return validateProfile(JSON.parse(data.choices[0].message.content));
+    return validateProfile(JSON.parse(data.choices[0].message.content), {
+      exclude: photo.exclude,
+    });
   } catch {
     throw bad;
   }

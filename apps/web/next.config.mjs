@@ -1,4 +1,7 @@
 export default {
+  // Allow the API to return its own 180s timeout and accept two 5 MiB
+  // reference photos with Base64 encoding overhead.
+  experimental: { proxyTimeout: 190000, proxyClientMaxBodySize: "14mb" },
   poweredByHeader: false,
   devIndicators: false,
   async rewrites() {

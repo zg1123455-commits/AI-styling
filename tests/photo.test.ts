@@ -1,6 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { preparePhoto, savePhoto } from "../apps/web/app/photo";
+import {
+  preparePhoto,
+  savePhoto,
+  reframePhoto,
+  compressReference,
+} from "../apps/web/app/photo";
 
 test("bad file, unsupported format, excessive bytes, unsafe download", async () => {
   await assert.rejects(preparePhoto(null), /照片/);
@@ -52,21 +57,37 @@ test("browser decoder, exposure, resize, JPEG export and bitmap cleanup", async 
     delete globalThis.document;
     delete globalThis.createImageBitmap;
   });
-  assert.deepEqual(await preparePhoto(jpeg), {
-    image: "data:image/jpeg;base64,AQ==",
-    warnings: [],
-  });
+  const flat = await preparePhoto(jpeg);
+  assert.equal(flat.image, "data:image/jpeg;base64,AQ==");
+  assert.match(flat.warnings.join(), /细节偏少/);
+  assert.match(flat.warnings.join(), /无法自动检测/);
+  assert.equal(flat.framed, undefined);
   assert.deepEqual(drawn, [1152, 1536]);
+  const image = "data:image/jpeg;base64,/9j/";
+  assert.equal(await compressReference(image), flat.image);
+  assert.deepEqual(drawn, [1152, 1536]);
+  await assert.rejects(
+    compressReference("https://example.org/test.jpg"),
+    /无法读取/,
+  );
+  await assert.rejects(
+    reframePhoto("data:image/png;base64,AQ==", 0, 1, 0, 0),
+    /JPG/,
+  );
   width = 400;
   height = 500;
   value = 10;
-  assert.equal((await preparePhoto(jpeg)).warnings.length, 2);
+  const dim = await preparePhoto(jpeg);
+  assert.match(dim.warnings.join(), /分辨率偏低/);
+  assert.match(dim.warnings.join(), /画面偏暗/);
   assert.deepEqual(drawn, [400, 500]);
   value = 250;
   assert.match((await preparePhoto(jpeg)).warnings.join(), /偏亮/);
+  width = 240;
+  await assert.rejects(reframePhoto(image, 0, 3, 0, 0), /裁切后的照片太小/);
   width = 30;
   await assert.rejects(preparePhoto(jpeg), /过小/);
-  assert.equal(closed, 4);
+  assert.equal(closed, 6);
 });
 
 test("share and correct download extension", async (t) => {

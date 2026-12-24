@@ -1,46 +1,53 @@
-import { useState, useRef, useEffect } from "react";
-import { preparePhoto, savePhoto } from "./photo";
-import { demoPairs, src, ids } from "./gallery";
-import type {
-  Analysis,
-  Profile,
-  Status,
-  Photo,
-  Edit,
+import { useState, useRef, useEffect, type SetStateAction } from "react";
+import { preparePhoto, savePhoto, compressReference, checkCrop } from "./photo";
+import { demoPairs, src } from "./gallery";
+import {
+  defaultBrief,
+  type Analysis,
+  type Brief,
+  type Profile,
+  type Status,
+  type Photo,
 } from "../../../packages/shared/contracts";
+import { basicPlans, pair, post, checkConsent } from "./studio-model";
+
+export { pair };
 type View =
   "home" | "preview" | "report" | "notes" | "grid" | "detail" | "guide";
 type Result = { image?: string; error?: string };
-export const base = ids.map((i) => String(i) + i);
-async function post<T>(
-  path: string,
-  body: Photo | Edit,
-  signal: AbortSignal,
-): Promise<T> {
-  const response = await fetch("/api/" + path, {
-    method: "POST",
-    signal,
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  const data = await response.json();
-  if (!response.ok) throw Error(data.error || "请求失败，请稍后再试");
-  return data;
-}
+type Round = { profile?: Profile; results: Record<string, Result> };
 const empty = { configured: false, analysisConfigured: false };
+const emptyRound = (): Round => ({ results: {} });
+const message = (e: unknown) =>
+  e instanceof Error ? e.message : "操作失败，请重试。";
+
 export function useStudio() {
-  const [view, setView] = useState<View>("home"),
-    [original, setPhoto] = useState(""),
-    [prefs, setPrefs] = useState(""),
-    [profile, setProfile] = useState<Profile>(),
-    [demo, setDemo] = useState(false),
-    [warnings, warn] = useState<string[]>([]),
-    [error, fail] = useState(""),
+  const [view, setView] = useState<View>("home");
+  const [source, setSource] = useState(""),
+    [original, setOriginal] = useState(""),
+    [framed, setFramed] = useState("");
+  const [prefs, updatePrefs] = useState(""),
+    [brief, updateBrief] = useState<Brief>(defaultBrief);
+  const [candidate, setCandidate] = useState(""),
+    [reference, setReference] = useState("");
+  const [multiple, setMultiple] = useState(false);
+  const [demo, setDemo] = useState(false),
+    [warnings, warn] = useState<string[]>([]);
+  const [error, fail] = useState(""),
     [status, configure] = useState<Status>(empty),
-    [chosen, choose] = useState("22");
-  const [results, update] = useState<Record<string, Result>>({});
+    [busy, setBusy] = useState("");
+  const [chosen, choose] = useState(pair(1, 1));
+  const [history, setHistory] = useState<Round[]>(() => [emptyRound()]);
+  const [round, setRound] = useState(0);
+  const { profile, results } = history[round];
+  const plans = profile?.plans ?? basicPlans;
+  const remainingKeys = plans
+    .map((_, i) => pair(i + 1, i + 1))
+    .filter((k) => !results[k]);
   const session = useRef(new AbortController()),
-    started = useRef(new Set<string>());
+    lock = useRef(false);
+  const pending = useRef(new Set<string>()),
+    [inFlight, setInFlight] = useState(0);
   useEffect(() => {
     session.current = new AbortController();
     return () => session.current.abort();
@@ -49,107 +56,302 @@ export function useStudio() {
     setView(next);
     window.scrollTo(0, 0);
   }
-  function reset() {
+  function cancel() {
     session.current.abort();
     session.current = new AbortController();
-    started.current.clear();
-    setPhoto("");
-    setPrefs("");
-    setProfile(undefined);
+    lock.current = false;
+    setBusy("");
     fail("");
-    warn([]);
+    pending.current.clear();
+    setInFlight(0);
+  }
+  function clearPlans() {
+    cancel();
+    setHistory([emptyRound()]);
+    setRound(0);
+    choose(pair(1, 1));
+  }
+  function clearPortrait() {
+    setCandidate("");
+    setReference("");
+  }
+  function setBrief(next: SetStateAction<Brief>) {
+    if (lock.current) return;
+    updateBrief(next);
+    clearPortrait();
+    fail("");
+  }
+  function setPrefs(next: string) {
+    if (!lock.current) {
+      updatePrefs(next);
+      clearPortrait();
+      fail("");
+    }
+  }
+  function reset() {
+    clearPlans();
+    clearPortrait();
+    setSource("");
+    setFramed("");
+    setOriginal("");
+    updatePrefs("");
+    updateBrief(defaultBrief);
     setDemo(false);
-    choose("22");
-    update({});
+    warn([]);
+    setMultiple(false);
     show("home");
   }
   function sample() {
     reset();
     setDemo(true);
-    setPhoto(src(0));
-    update(Object.fromEntries(demoPairs.map((k, i) => [k, { image: src(i) }])));
+    setOriginal(src(0));
+    setHistory([
+      {
+        results: Object.fromEntries(
+          demoPairs
+            .slice(1)
+            .map((k, i) => [pair(+k[0], +k[1]), { image: src(i + 1) }]),
+        ),
+      },
+    ]);
     show("grid");
   }
-  async function upload(file: File) {
-    session.current.abort();
-    session.current = new AbortController();
+  function revise() {
+    clearPlans();
+    show("preview");
+  }
+  function applyCrop(image: string) {
+    if (!image || lock.current) return;
+    clearPlans();
+    clearPortrait();
+    void run("正在检查构图", async (signal) => {
+      const result = await checkCrop(image);
+      if (signal.aborted) return;
+      setOriginal(image);
+      warn(result.warnings);
+      setMultiple(result.multiple);
+    });
+  }
+  // Only one paid planning or portrait step per session. Never accept late
+  // responses after clearing a photo, changing inputs or starting a new upload.
+  async function run(
+    label: string,
+    task: (signal: AbortSignal) => Promise<void>,
+    onError?: () => void,
+  ) {
+    if (lock.current || pending.current.size) return;
+    lock.current = true;
+    setBusy(label);
+    fail("");
     const { signal } = session.current;
     try {
+      await task(signal);
+    } catch (e) {
+      if (!signal.aborted) {
+        fail(message(e));
+        onError?.();
+      }
+    } finally {
+      if (!signal.aborted) {
+        lock.current = false;
+        setBusy("");
+      }
+    }
+  }
+  async function upload(file: File) {
+    cancel();
+    await run("正在检查照片", async (signal) => {
       const photo = await preparePhoto(file);
+      if (signal.aborted) return;
       const config = await fetch("/api/status", { signal })
-        .then((r) => r.json())
+        .then((r) => (r.ok ? r.json() : empty))
         .catch(() => empty);
       if (signal.aborted) return;
       configure(config);
-      setPhoto(photo.image);
+      setSource(photo.image);
+      setFramed(photo.framed ?? "");
+      setOriginal(photo.image);
       warn(photo.warnings);
-      setPrefs("");
-      setProfile(undefined);
-      fail("");
+      setMultiple(photo.multiple);
+      clearPortrait();
+      setDemo(false);
+      setHistory([emptyRound()]);
+      setRound(0);
       show("preview");
-    } catch (e) {
-      if (!signal.aborted)
-        fail(e instanceof Error ? e.message : "无法读取照片");
-    }
+    });
   }
-  const photo = { image: original, preferences: prefs.trim() };
-  async function analyze() {
-    const { signal } = session.current;
-    fail("");
-    setProfile(undefined);
-    show("report");
-    try {
-      const { profile } = await post<{ profile: Analysis }>(
-        "analyze",
+  const photo: Photo = { image: original, preferences: prefs.trim(), brief };
+  function canSend(needsReference = true) {
+    if (!original || demo) return false;
+    if (multiple) {
+      fail("请先手动裁出单人照片，或更换照片。");
+      return false;
+    }
+    const problem = checkConsent(brief);
+    if (problem) {
+      fail(problem);
+      return false;
+    }
+    if (needsReference && brief.mode !== "original" && !reference) {
+      fail("请先生成并确认参考人像，或选择原图试妆。");
+      return false;
+    }
+    return true;
+  }
+  async function optimize() {
+    if (!status.configured || brief.mode === "original" || !canSend(false))
+      return;
+    await run("正在生成人像，请稍候", async (signal) => {
+      const { image } = await post<{ image: string }>(
+        "optimize",
         photo,
         signal,
       );
       if (signal.aborted) return;
-      if (!profile.ok) throw Error(profile.reason);
-      setProfile(profile);
-    } catch (e) {
+      const result = await compressReference(image);
       if (!signal.aborted) {
-        fail(e instanceof Error ? e.message : "分析失败");
-        show("preview");
+        setCandidate(result);
+        setReference("");
       }
+    });
+  }
+  function acceptReference() {
+    if (candidate && !lock.current) {
+      setReference(candidate);
+      setCandidate("");
+      fail("");
     }
   }
+  function rejectReference() {
+    cancel();
+    clearPortrait();
+    updateBrief((prev) => ({ ...prev, mode: "original" }));
+  }
+  async function design(more: boolean) {
+    if (!status.analysisConfigured || !canSend()) return;
+    await run(
+      more ? "正在设计新方案" : "正在分析五官与设计造型",
+      async (signal) => {
+        if (!more) show("report");
+        const exclude = more
+          ? history
+              .flatMap((h) => h.profile?.plans.map((p) => p.name) ?? [])
+              .slice(-48)
+          : undefined;
+        const data = await post<{ profile: Analysis }>(
+          "analyze",
+          { ...photo, exclude },
+          signal,
+        );
+        if (signal.aborted) return;
+        if (!data.profile.ok) throw Error(data.profile.reason);
+        const next = { profile: data.profile, results: {} };
+        if (more) {
+          setHistory([...history, next]);
+          setRound(history.length);
+          show("grid");
+        } else {
+          setHistory([next]);
+          setRound(0);
+        }
+      },
+      () => {
+        if (!more) show("preview");
+      },
+    );
+  }
+  function switchRound(index: number) {
+    if (lock.current || !history[index] || pending.current.size) return;
+    fail("");
+    setRound(index);
+    show("grid");
+  }
   async function edit(k: string) {
-    if (demo || started.current.has(k)) return;
-    started.current.add(k);
+    if (
+      lock.current ||
+      pending.current.has(k) ||
+      results[k]?.image ||
+      !status.configured ||
+      !canSend()
+    )
+      return;
+    if (pending.current.size >= 4) {
+      fail("已有四套造型正在生成，请稍后再试。");
+      return;
+    }
+    const [makeup, hair] = k.split(":").map(Number);
+    if (!plans[makeup - 1] || !plans[hair - 1]) return;
+    fail("");
+    pending.current.add(k);
+    setInFlight(pending.current.size);
     const { signal } = session.current;
     const put = (result: Result) => {
-      if (!signal.aborted) update((prev) => ({ ...prev, [k]: result }));
+      if (!signal.aborted)
+        setHistory((prev) =>
+          prev.map((r, i) =>
+            i === round ? { ...r, results: { ...r.results, [k]: result } } : r,
+          ),
+        );
     };
     put({});
     try {
       const { image } = await post<{ image: string }>(
         "edit",
-        { ...photo, makeup: +k[0], hair: +k[1], profile },
+        { ...photo, makeup, hair, profile, reference: reference || undefined },
         signal,
       );
       if (!image) throw Error("未收到图片");
       put({ image });
     } catch (e) {
+      put({ error: message(e) });
+    } finally {
       if (!signal.aborted) {
-        started.current.delete(k);
-        put({ error: e instanceof Error ? e.message : "生成失败" });
+        pending.current.delete(k);
+        setInFlight(pending.current.size);
       }
     }
   }
-  function generate() {
+  function batch(keys: string[]) {
+    if (
+      !keys.length ||
+      lock.current ||
+      pending.current.size ||
+      !status.configured ||
+      !canSend()
+    )
+      return;
     show("grid");
-    base.forEach(edit);
+    keys.forEach((k) => void edit(k));
+  }
+  function generate(start = 0) {
+    batch(
+      plans
+        .slice(start, start + 4)
+        .map((_, i) => pair(start + i + 1, start + i + 1))
+        .filter((k) => !results[k]),
+    );
+  }
+  function nextBatch() {
+    batch(remainingKeys.slice(0, 4));
   }
   function pick(k: string) {
+    if (lock.current) return;
+    if (!results[k]) {
+      if (demo || !status.configured || !canSend()) return;
+      if (pending.current.size >= 4) {
+        fail("已有四套造型正在生成，请稍后再试。");
+        return;
+      }
+      void edit(k);
+    }
     choose(k);
-    if (!results[k]) void edit(k);
     show("detail");
   }
   async function save() {
     const image = results[chosen]?.image;
     if (!image) return;
-    const name = "LookMuse-" + chosen + ".jpg";
+    const name =
+      "LookMuse-" + (round + 1) + "-" + chosen.replace(":", "-") + ".jpg";
     if (demo) {
       const a = document.createElement("a");
       a.href = image;
@@ -167,11 +369,18 @@ export function useStudio() {
     view,
     show,
     original,
+    source,
+    framed,
+    applyCrop,
     prefs,
     setPrefs,
+    brief,
+    setBrief,
     profile,
+    plans,
     demo,
     warnings,
+    multiple,
     error,
     status,
     chosen,
@@ -179,11 +388,25 @@ export function useStudio() {
     reset,
     sample,
     upload,
-    analyze,
+    analyze: () => design(false),
+    refreshPlans: () => design(true),
     edit,
     generate,
     pick,
     save,
+    reference,
+    candidate,
+    optimize,
+    acceptReference,
+    rejectReference,
+    revise,
+    busy,
+    nextBatch,
+    remaining: remainingKeys.length,
+    round,
+    rounds: history.length,
+    switchRound,
+    inFlight,
   };
 }
 export type Studio = ReturnType<typeof useStudio>;
