@@ -90,6 +90,7 @@ export type Profile = {
     confidence: "高" | "中" | "低" | "无法判断";
   }[];
   plans: Plan[];
+  corrections?: string;
 };
 export type Analysis = Profile | { ok: false; reason: string };
 export type Photo = {
@@ -97,6 +98,7 @@ export type Photo = {
   preferences: string;
   brief?: Brief;
   exclude?: string[];
+  corrections?: string;
 };
 export type Edit = Photo & {
   makeup: number;
@@ -105,3 +107,12 @@ export type Edit = Photo & {
   reference?: string;
 };
 export type Status = { configured: boolean; analysisConfigured: boolean };
+
+export const portraitThreshold = 95;
+export type PortraitReview = {
+  score: number;
+  passed: boolean;
+  feedback: string;
+  critical: boolean;
+};
+export type ReviewRequest = Photo & { reference: string; attempt: number };

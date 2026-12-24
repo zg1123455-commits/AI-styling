@@ -22,7 +22,8 @@ export async function edit(
   call: typeof fetch,
   signal: AbortSignal,
 ): Promise<string> {
-  const images = options.reference ? [image, options.reference] : [image];
+  // Reuse the approved portrait for every look, never a previous styling result.
+  const images = [options.reference ?? image];
   return render(images, buildPrompt(options), key, call, signal);
 }
 
@@ -54,7 +55,7 @@ async function render(
     body: JSON.stringify({
       model: "qwen-image-3.0",
       input: { messages: [{ role: "user", content: contentParts }] },
-      parameters: { n: 1, prompt_extend: true, response_format: "b64_json" },
+      parameters: { n: 1, prompt_extend: false, response_format: "b64_json" },
     }),
   });
   const bad = failure(502, "");

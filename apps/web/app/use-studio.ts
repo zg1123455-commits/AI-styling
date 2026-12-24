@@ -6,6 +6,7 @@ import {
   type Analysis,
   type Brief,
   type Profile,
+  type PortraitReview,
   type Status,
   type Photo,
 } from "../../../packages/shared/contracts";
@@ -28,6 +29,9 @@ export function useStudio() {
     [framed, setFramed] = useState("");
   const [prefs, updatePrefs] = useState(""),
     [brief, updateBrief] = useState<Brief>(defaultBrief);
+  const [reviews, setReviews] = useState<
+    { image: string; review: PortraitReview }[]
+  >([]);
   const [candidate, setCandidate] = useState(""),
     [reference, setReference] = useState("");
   const [multiple, setMultiple] = useState(false);
@@ -72,6 +76,7 @@ export function useStudio() {
     choose(pair(1, 1));
   }
   function clearPortrait() {
+    setReviews([]);
     setCandidate("");
     setReference("");
   }
@@ -168,6 +173,10 @@ export function useStudio() {
         .catch(() => empty);
       if (signal.aborted) return;
       configure(config);
+      updateBrief((prev) => ({
+        ...prev,
+        mode: config.configured ? "smart" : "original",
+      }));
       setSource(photo.image);
       setFramed(photo.framed ?? "");
       setOriginal(photo.image);
@@ -198,34 +207,99 @@ export function useStudio() {
     }
     return true;
   }
+  function releasePortrait(image: string, approved: Profile) {
+    setCandidate("");
+    setReference(image);
+    fail("");
+    show("grid");
+    for (let i = 1; i <= 4; i++)
+      void edit(pair(i, i), { profile: approved, reference: image });
+  }
   async function optimize() {
-    if (!status.configured || brief.mode === "original" || !canSend(false))
+    if (
+      !status.configured ||
+      brief.mode === "original" ||
+      !canSend(false) ||
+      lock.current ||
+      reviews.length
+    )
       return;
-    await run("正在生成人像，请稍候", async (signal) => {
-      const { image } = await post<{ image: string }>(
-        "optimize",
+    await run("DeepSeek 正在检查原照与设计造型", async (signal) => {
+      const makePortrait = async (corrections?: string) => {
+        const { image } = await post<{ image: string }>(
+          "optimize",
+          { ...photo, corrections },
+          signal,
+        );
+        signal.throwIfAborted();
+        const result = await compressReference(image);
+        signal.throwIfAborted();
+        return result;
+      };
+      if (!status.analysisConfigured) {
+        setBusy("正在生成参考人像");
+        setCandidate(await makePortrait());
+        return;
+      }
+      const { profile: analysis } = await post<{ profile: Analysis }>(
+        "analyze",
         photo,
         signal,
       );
-      if (signal.aborted) return;
-      const result = await compressReference(image);
-      if (!signal.aborted) {
-        setCandidate(result);
-        setReference("");
+      signal.throwIfAborted();
+      if (!analysis.ok) throw Error(analysis.reason);
+      setHistory([{ profile: analysis, results: {} }]);
+      setRound(0);
+      let feedback = "";
+      const attempts: { image: string; review: PortraitReview }[] = [];
+      for (const attempt of [1, 2]) {
+        setBusy("千问正在生成第 " + attempt + " 张底片");
+        const image = await makePortrait(
+          [analysis.corrections, feedback]
+            .filter(Boolean)
+            .join("；")
+            .slice(0, 600),
+        );
+        setBusy("DeepSeek 正在质检底片（" + attempt + "/2）");
+        const { review } = await post<{ review: PortraitReview }>(
+          "review",
+          { ...photo, reference: image, attempt },
+          signal,
+        );
+        signal.throwIfAborted();
+        attempts.push({ image, review });
+        if (review.passed) {
+          setReviews(attempts);
+          releasePortrait(image, analysis);
+          return;
+        }
+        feedback = review.feedback;
       }
+      // Never request a third review. Let the user compare both attempts.
+      setReviews(attempts);
+      setCandidate(
+        attempts[1].review.score > attempts[0].review.score
+          ? attempts[1].image
+          : attempts[0].image,
+      );
     });
   }
   function acceptReference() {
-    if (candidate && !lock.current) {
-      setReference(candidate);
-      setCandidate("");
-      fail("");
+    if (!candidate || lock.current) return;
+    if (profile && reviews.length) {
+      releasePortrait(candidate, profile);
+      return;
     }
+    setReference(candidate);
+    setCandidate("");
+    fail("");
   }
   function rejectReference() {
+    const analyzed = profile;
     cancel();
     clearPortrait();
     updateBrief((prev) => ({ ...prev, mode: "original" }));
+    if (analyzed && candidate) show("report");
   }
   async function design(more: boolean) {
     if (!status.analysisConfigured || !canSend()) return;
@@ -266,13 +340,18 @@ export function useStudio() {
     setRound(index);
     show("grid");
   }
-  async function edit(k: string) {
+  async function edit(
+    k: string,
+    approved?: { profile: Profile; reference: string },
+  ) {
+    const activeProfile = approved?.profile ?? profile;
+    const activePlans = activeProfile?.plans ?? plans;
     if (
-      lock.current ||
+      (lock.current && !approved) ||
       pending.current.has(k) ||
       results[k]?.image ||
       !status.configured ||
-      !canSend()
+      !canSend(!approved)
     )
       return;
     if (pending.current.size >= 4) {
@@ -280,7 +359,7 @@ export function useStudio() {
       return;
     }
     const [makeup, hair] = k.split(":").map(Number);
-    if (!plans[makeup - 1] || !plans[hair - 1]) return;
+    if (!activePlans[makeup - 1] || !activePlans[hair - 1]) return;
     fail("");
     pending.current.add(k);
     setInFlight(pending.current.size);
@@ -297,7 +376,13 @@ export function useStudio() {
     try {
       const { image } = await post<{ image: string }>(
         "edit",
-        { ...photo, makeup, hair, profile, reference: reference || undefined },
+        {
+          ...photo,
+          makeup,
+          hair,
+          profile: activeProfile,
+          reference: (approved?.reference ?? reference) || undefined,
+        },
         signal,
       );
       if (!image) throw Error("未收到图片");
@@ -396,6 +481,10 @@ export function useStudio() {
     save,
     reference,
     candidate,
+    reviews,
+    selectCandidate: (index: number) => {
+      if (reviews[index]) setCandidate(reviews[index].image);
+    },
     optimize,
     acceptReference,
     rejectReference,

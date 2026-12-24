@@ -1,5 +1,6 @@
 import type {
   Brief,
+  ReviewRequest,
   Plan,
   Photo,
   Edit,
@@ -30,8 +31,8 @@ export function checkConsent(brief: Brief) {
 }
 
 export async function post<T>(
-  path: "analyze" | "edit" | "optimize",
-  body: Photo | Edit,
+  path: "analyze" | "edit" | "optimize" | "review",
+  body: Photo | Edit | ReviewRequest,
   signal: AbortSignal,
 ): Promise<T> {
   const res = await fetch("/api/" + path, {

@@ -1,4 +1,5 @@
 import {
+  portraitThreshold,
   audiences,
   scenes,
   vibes,
@@ -68,8 +69,12 @@ function toggle<T>(items: T[], value: T) {
 }
 
 const modes = [
-  ["original", "原图试妆", "直接在选好的照片上设计妆发。"],
-  ["smart", "智能优化", "整理姿势、光线和背景，尽量保留本人特征。"],
+  ["original", "原图试妆", "跳过底片生成，保留自拍的表情、眼镜、姿势和背景。"],
+  [
+    "smart",
+    "智能优化",
+    "先生成标准底片，放松嘴角、调整坐姿与视角，减弱额头反光，整理碎发。",
+  ],
   ["studio", "专业写真", "尝试新构图、造型环境和服装，效果仅供参考。"],
 ] as const;
 
@@ -169,6 +174,13 @@ function Requirements({ s, minor }: { s: Studio; minor: boolean }) {
             ))}
           </div>
           <small>{modes.find(([mode]) => mode === b.mode)?.[2]}</small>
+          {b.mode !== "original" && (
+            <small>
+              {b.limits.includes("保留眼镜")
+                ? "已选择保留眼镜，将减弱镜片反光。"
+                : "默认摘下眼镜。如需保留，请在更多个性化设置中选择「保留眼镜」。"}
+            </small>
+          )}
         </fieldset>
       )}
     </>
@@ -179,6 +191,49 @@ function Candidate({ s }: { s: Studio }) {
   useEffect(() => {
     window.scrollTo(0, 0);
   }, []);
+  const choice = s.reviews.findIndex((r) => r.image === s.candidate);
+  if (choice >= 0)
+    return (
+      <section className="split">
+        <Portrait
+          key={choice}
+          original={s.original}
+          image={s.candidate}
+          alt={"底片 " + (choice + 1)}
+        />
+        <div>
+          <div className="eyebrow">PORTRAIT CHECK · 2 / 2</div>
+          <h2>两张底片都未通过质检</h2>
+          <p>
+            已停止自动重拍。请对照原图检查脸型、眼鼻、嘴角和光线。评分针对成片质量，不评价长相。
+          </p>
+          <div className="choices">
+            {s.reviews.map(({ review }, index) => (
+              <button
+                key={index}
+                className={choice === index ? "chip current" : "chip"}
+                aria-pressed={choice === index}
+                onClick={() => s.selectCandidate(index)}
+              >
+                底片 {index + 1} · {review.score} 分
+              </button>
+            ))}
+          </div>
+          <p>{s.reviews[choice].review.feedback}</p>
+          <small>
+            仍要用底片 {choice + 1} 生成四张造型吗？点击后千问将按四张计费。
+          </small>
+          <div className="actions">
+            <button className="primary" onClick={s.acceptReference}>
+              使用这张生成四套造型
+            </button>
+            <button className="secondary" onClick={s.rejectReference}>
+              不生成，查看分析
+            </button>
+          </div>
+        </div>
+      </section>
+    );
   return (
     <section className="split">
       <Portrait original={s.original} image={s.candidate} alt="参考人像" />
@@ -186,20 +241,28 @@ function Candidate({ s }: { s: Studio }) {
         <div className="eyebrow">PORTRAIT CHECK</div>
         <h2>这张人像像你吗？</h2>
         <p>
-          点「看原图」核对五官、发际线和轮廓。如果长相发生变化，建议使用原图。
+          点「看原图」对照脸型、眼鼻和唇形。检查嘴角是否放松、额头是否还有强反光、肩颈是否自然。
         </p>
         <small>
-          确认后，生成造型时会同时发送所选照片与参考人像。此步不会自动生成造型。
+          确认后，千问只用这张底片生成造型。重新拍摄会再次发送原图并单独计费。
         </small>
         <div className="actions">
           <button
             className="primary"
+            disabled={!!s.busy}
             onClick={() => {
               s.acceptReference();
               window.scrollTo(0, 0);
             }}
           >
             确认使用
+          </button>
+          <button
+            className="secondary"
+            disabled={!!s.busy}
+            onClick={s.optimize}
+          >
+            {s.busy || "重新拍摄"}
           </button>
           <button className="secondary" onClick={s.rejectReference}>
             使用原图
@@ -311,11 +374,13 @@ export function Preview({ s, upload }: { s: Studio; upload: () => void }) {
             {unavailable
               ? "未成年人造型需先配置 DeepSeek 分析模型，当前可体验示例。"
               : needsReference
-                ? "请先完成偏好设置。确认后，千问将收到所选照片与需求，生成一张参考人像，可能计费。"
+                ? analysisConfigured
+                  ? `DeepSeek 先分析原照，再对照原照检查千问底片。达到 ${portraitThreshold} 分且无明显失真，自动生成四张造型。最多两轮质检，仍未通过会询问你。最多计费 1 次分析、2 次底片、2 次质检和 4 张造型。只想先看建议可选原图试妆。`
+                  : "千问将收到所选照片，生成一张参考人像，可能计费。未配置 DeepSeek，需自行检查底片。"
                 : analysisConfigured
                   ? "确认分析后，所选照片和需求将发送给 DeepSeek，可能计费。你可以先看建议，再决定是否生成效果图。"
                   : configured
-                    ? "当前使用基础方案。所选照片、已确认的参考人像和需求将发送给千问，四套造型分别计费。"
+                    ? "当前使用基础方案。当前底片和需求将发送给千问，四套造型分别计费。"
                     : "当前仅本地预览。配置 DeepSeek 后可分析，配置千问后可出图。"}
             请使用本人或获授权的照片。
           </small>
@@ -345,7 +410,9 @@ export function Preview({ s, upload }: { s: Studio; upload: () => void }) {
                 (unavailable
                   ? "体验示例"
                   : needsReference
-                    ? "生成参考人像"
+                    ? analysisConfigured
+                      ? "分析并生成四套造型"
+                      : "生成参考人像"
                     : analysisConfigured
                       ? s.error
                         ? "重新分析"

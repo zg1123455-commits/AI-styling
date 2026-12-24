@@ -57,7 +57,7 @@ const profile = {
     colors: ["暖棕"],
   })),
 };
-async function setup(t, analysis = null) {
+async function setup(t, analysis = null, scores = [95]) {
   const { render, fireEvent, waitFor } = await testing;
   const calls = [];
   t.mock.method(globalThis, "fetch", async (url, options) => {
@@ -67,6 +67,17 @@ async function setup(t, analysis = null) {
         analysisConfigured: !!analysis,
       });
     calls.push({ url, ...JSON.parse(options.body) });
+    if (url === "/api/review") {
+      const score = scores.shift();
+      return Response.json({
+        review: {
+          score,
+          passed: score >= 95,
+          feedback: "纠正嘴角",
+          critical: false,
+        },
+      });
+    }
     return Response.json(
       url === "/api/analyze"
         ? { profile: analysis }
@@ -117,6 +128,7 @@ test("示例混搭、原图对比和教程不计费", async (t) => {
 test("四套并发、复用组合和清空照片", async (t) => {
   const { click, ui, upload, calls, pick } = await setup(t);
   await upload();
+  click("原图试妆");
   click("生成四套造型");
   await pick();
   assert.deepEqual(
@@ -137,6 +149,7 @@ test("四套并发、复用组合和清空照片", async (t) => {
 test("确认分析不自动出图，混搭复用分析", async (t) => {
   const { click, ui, upload, calls, pick } = await setup(t, profile);
   await upload();
+  click("原图试妆");
   click("分析我的妆发");
   await ui.findByText("脸型建议");
   assert.equal(calls.length, 1);
@@ -158,13 +171,14 @@ test("重拍建议保留偏好，不出图", async (t) => {
     reason: "建议重拍",
   });
   await upload();
+  click("原图试妆");
   click("分析我的妆发");
   await ui.findByText("建议重拍");
   assert.equal(ui.getByRole("textbox").value, "保留发色");
   assert.equal(calls.length, 1);
 });
 
-test("儿童考级需要授权，参考人像确认后仅用于出图", async (t) => {
+test("儿童考级需要授权，底片通过后自动生成四套", async (t) => {
   const { ui, upload, click, calls } = await setup(t, profile);
   const { fireEvent } = await testing;
   await upload();
@@ -172,26 +186,23 @@ test("儿童考级需要授权，参考人像确认后仅用于出图", async (t
   click("舞台演出 / 考级");
   click("活力元气");
   click("智能优化");
-  assert.equal(ui.getByText("生成参考人像").disabled, true);
+  assert.equal(ui.getByText("分析并生成四套造型").disabled, true);
   assert.equal(calls.length, 0);
   fireEvent.click(ui.getByRole("checkbox"));
-  click("生成参考人像");
-  await ui.findByText("确认使用");
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].url, "/api/optimize");
+  click("分析并生成四套造型");
+  await ui.findByAltText("妆容2 · 发型2");
+  assert.deepEqual(
+    calls.slice(0, 3).map((x) => x.url),
+    ["/api/analyze", "/api/optimize", "/api/review"],
+  );
   assert.equal(calls[0].brief.guardian, true);
-  click("确认使用");
-  click("分析我的妆发");
-  await ui.findByText("脸型建议");
   assert.equal(calls[1].reference, undefined);
   assert.equal(calls[1].brief.scene, "舞台演出 / 考级");
   assert.deepEqual(calls[1].brief.vibes, ["活力元气"]);
-  click("生成四套造型");
-  await ui.findByAltText("妆容2 · 发型2");
-  assert.equal(calls.length, 6);
+  assert.equal(calls.length, 7);
   assert.ok(
     calls
-      .slice(2)
+      .slice(3)
       .every((x) => x.reference && x.image && x.brief.mode === "smart"),
   );
 });
@@ -223,6 +234,7 @@ async function session(t, respond) {
       new Blob([new Uint8Array([255, 216, 255])], { type: "image/jpeg" }),
     ),
   );
+  await invoke((s) => s.setBrief({ ...s.brief, mode: "original" }));
   return { calls, result, invoke };
 }
 
@@ -334,7 +346,27 @@ test("React 与 NestJS 全流程：真实 HTTP 请求，模拟两家模型，按
       calls.push(body);
       if (body.model === "deepseek-flash")
         return Response.json({
-          choices: [{ message: { content: JSON.stringify(profile) } }],
+          choices: [
+            {
+              message: {
+                content: JSON.stringify(
+                  body.messages[1].content.length === 3
+                    ? {
+                        score: 95,
+                        checks: {
+                          eyes: "一致",
+                          nose: "一致",
+                          contour: "一致",
+                          lips: "一致",
+                        },
+                        critical: false,
+                        feedback: "通过",
+                      }
+                    : profile,
+                ),
+              },
+            },
+          ],
         });
       return Response.json({
         output: {
@@ -363,22 +395,61 @@ test("React 与 NestJS 全流程：真实 HTTP 请求，模拟两家模型，按
       ],
     },
   });
-  await ui.findByText("智能优化");
-  click("智能优化");
-  click("生成参考人像");
-  await ui.findByText("确认使用");
-  click("确认使用");
-  click("分析我的妆发");
+
+  await ui.findByText("分析并生成四套造型");
+  assert.equal(calls.length, 0);
+  click("分析并生成四套造型");
+  await ui.findByAltText("妆容4 · 发型4");
+  assert.equal(calls.length, 7);
+  assert.deepEqual(events, [
+    "analyze",
+    "optimize",
+    "review",
+    "edit",
+    "edit",
+    "edit",
+    "edit",
+  ]);
+  assert.equal(calls[2].messages[1].content.length, 3);
+  assert.equal(calls[6].input.messages[0].content.length, 2);
+});
+
+test("两次低分不再自动请求，人工选择继续，重拍采用上轮反馈", async (t) => {
+  const { ui, upload, click, calls } = await setup(t, profile, [88, 94]);
+  await upload();
+  click("分析并生成四套造型");
+  await ui.findByText("两张底片都未通过质检");
+  assert.deepEqual(
+    calls.map((c) => c.url),
+    [
+      "/api/analyze",
+      "/api/optimize",
+      "/api/review",
+      "/api/optimize",
+      "/api/review",
+    ],
+  );
+  assert.match(calls[3].corrections, /纠正嘴角/);
+  assert.equal(calls[4].attempt, 2);
+  click("使用这张生成四套造型");
+  await ui.findByAltText("妆容4 · 发型4");
+  assert.equal(calls.length, 9);
+});
+test("第二次达标才生图，拒绝底片后不自动产生新请求", async (t) => {
+  const first = await setup(t, profile, [88, 95]);
+  await first.upload();
+  first.click("分析并生成四套造型");
+  await first.ui.findByAltText("妆容4 · 发型4");
+  assert.equal(first.calls.length, 9);
+  assert.equal(first.calls[4].url, "/api/review");
+  assert.equal(first.calls[5].url, "/api/edit");
+});
+test("两轮未通过可以拒绝出图并复用分析", async (t) => {
+  const { ui, upload, click, calls } = await setup(t, profile, [49, 71]);
+  await upload();
+  click("分析并生成四套造型");
+  await ui.findByText("两张底片都未通过质检");
+  click("不生成，查看分析");
   await ui.findByText("脸型建议");
-  assert.equal(calls.length, 2);
-  fireEvent.click(ui.getAllByText("只生成这套")[10]);
-  await ui.findByText("教我怎么做");
-  click("发型12");
-  await ui.findByText("教我怎么做");
-  assert.equal(calls.length, 4);
-  const content = calls[3].input.messages[0].content;
-  assert.equal(content.length, 3);
-  assert.match(content[2].text, /妆容11/);
-  assert.match(content[2].text, /发型12/);
-  assert.deepEqual(events, ["optimize", "analyze", "edit", "edit"]);
+  assert.equal(calls.length, 5);
 });

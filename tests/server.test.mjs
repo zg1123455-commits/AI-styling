@@ -65,7 +65,7 @@ test("千问同步编辑传入原照片和提示词，返回 data URL", async (t
   assert.equal(model, "qwen-image-3.0");
   assert.equal(input.messages[0].content[0].image, image);
   assert.ok(input.messages[0].content[1].text.length > 50);
-  assert.equal(parameters.prompt_extend, true);
+  assert.equal(parameters.prompt_extend, false);
   assert.equal(parameters.n, 1);
   assert.equal(parameters.response_format, "b64_json");
 });
@@ -316,7 +316,7 @@ test("场景与限制进入分析，换批排除同名项，保持 8 至 12 个�
   assert.equal(exhausted.status, 502);
 });
 
-test("动态混搭支持两位编号，确认人像只作为第二张参考图，单项锁定不会发送另一项", async (t) => {
+test("动态混搭支持两位编号，只将确认后的底片交给千问，单项锁定不会发送另一项", async (t) => {
   const received = [];
   const { post } = await sandbox(t, (_, opts) => {
     received.push(JSON.parse(opts.body).input.messages[0].content);
@@ -326,9 +326,9 @@ test("动态混搭支持两位编号，确认人像只作为第二张参考图�
   const brief = { ...defaultBrief, mode: "smart", scene: "通勤" };
   const params = { ...edit, brief, profile, makeup: 12, hair: 10, reference };
   assert.equal((await post(params)).status, 200);
-  const [first, second, { text }] = received[0];
-  assert.deepEqual(first, { image });
-  assert.deepEqual(second, { image: reference });
+  assert.equal(received[0].length, 2);
+  const [first, { text }] = received[0];
+  assert.deepEqual(first, { image: reference });
   assert.match(text, /妆丑/);
   assert.match(text, /发癸/);
   assert.match(text, /通勤/);
@@ -341,7 +341,7 @@ test("动态混搭支持两位编号，确认人像只作为第二张参考图�
       (await post({ ...params, brief: { ...brief, scope } })).status,
       200,
     );
-    const prompt = received.at(-1)[2].text;
+    const prompt = received.at(-1)[1].text;
     assert.ok(prompt.includes(keep) && !prompt.includes(omit));
   }
 });
@@ -441,4 +441,41 @@ test("无效授权、伪造选项、越界编号、分析结构或参考图在�
     400,
   );
   assert.equal(calls, 0);
+});
+
+test("95 分边界与四处结构复核，第三轮不调用供应商", async (t) => {
+  const checks = { eyes: "一致", nose: "一致", lips: "一致", contour: "一致" };
+  let result;
+  let calls = 0;
+  const { get } = await sandbox(
+    t,
+    () => {
+      calls++;
+      return answer(result);
+    },
+    "",
+    2000,
+    "test",
+  );
+  const check = async (attempt = 1) =>
+    request(get, "review", {
+      image,
+      reference: image,
+      brief: { ...defaultBrief, mode: "smart" },
+      attempt,
+    });
+  for (const [change, passed] of [
+    [{ score: 94 }, false],
+    [{ score: 95 }, true],
+    [{ score: 100, critical: true }, false],
+    [{ score: 99, checks: { ...checks, eyes: "变化" } }, false],
+    [{ score: 98, checks: { ...checks, nose: "无法判断" } }, false],
+    [{ score: 97, checks: undefined }, false],
+  ]) {
+    result = { checks, critical: false, feedback: "成片质检", ...change };
+    const data = await (await check()).json();
+    assert.equal(data.review.passed, passed);
+  }
+  assert.equal((await check(3)).status, 400);
+  assert.equal(calls, 6);
 });

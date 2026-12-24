@@ -94,7 +94,7 @@ function RequestNotice({ s }: { s: Studio }) {
   return (
     <small>
       {s.status.configured
-        ? "生成效果图时，所选照片、需求、对应建议和已确认的参考人像会发送给千问，每张分别计费。"
+        ? "生成效果图时，当前底片、需求和对应建议会发送给千问，每张分别计费。"
         : "已完成分析。生成效果图需配置千问密钥并重启。"}
     </small>
   );
@@ -105,7 +105,15 @@ export function Report({ s }: { s: Studio }) {
   return (
     <section className="split report">
       <div className="photo-panel">
-        <img className="preview" src={s.original} alt="自拍" />
+        {s.reference ? (
+          <Portrait
+            image={s.reference}
+            original={s.original}
+            alt="已确认的造型底片"
+          />
+        ) : (
+          <img className="preview" src={s.original} alt="自拍" />
+        )}
         <small>
           {s.brief.scene} · {s.brief.scope} · {s.brief.change}
         </small>
@@ -120,7 +128,7 @@ export function Report({ s }: { s: Studio }) {
         <div>
           <div className="eyebrow">STYLE NOTES</div>
           <h2>你的妆发建议</h2>
-          <small>分析基于这一张照片，光线和角度可能影响判断。</small>
+          <small>分析基于所选原照，光线和角度可能影响判断。</small>
           <h3>轮廓与比例</h3>
           <p>{p.face}</p>
           <h3>五官特点</h3>
@@ -246,6 +254,20 @@ export function Grid({ s, upload }: { s: Studio; upload: () => void }) {
           </div>
         )}
       </div>
+      {s.reviews.length > 0 && (
+        <details>
+          <summary>
+            底片质检 ·{" "}
+            {s.reviews.map((x) => x.review.score + " 分").join(" / ")} ·{" "}
+            {s.reviews.some((x) => x.review.passed) ? "通过" : "手动选用"}
+          </summary>
+          {s.reviews.map(({ review }, i) => (
+            <p key={i}>
+              第 {i + 1} 轮 · {review.feedback}
+            </p>
+          ))}
+        </details>
+      )}
       {s.rounds > 1 && (
         <div className="choices rounds" aria-label="本次设计记录">
           {Array.from({ length: s.rounds }, (_, i) => (

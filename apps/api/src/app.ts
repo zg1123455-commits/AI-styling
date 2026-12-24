@@ -11,15 +11,15 @@ import {
 import { NestFactory } from "@nestjs/core";
 import { json, type Request, type Response, type NextFunction } from "express";
 import { parseInput } from "./input";
-import { Problem } from "./http";
-import { analyze } from "./deepseek";
+import { Problem, validImage, MB } from "./http";
+import { analyze, review } from "./deepseek";
 import { edit, optimize } from "./qwen";
 import type { Status } from "../../../packages/shared/contracts";
 import { randomUUID } from "node:crypto";
 
 export type UsageEvent = {
   id: string;
-  operation: "edit" | "analyze" | "optimize";
+  operation: "edit" | "analyze" | "optimize" | "review";
   status: number;
   durationMs: number;
   createdAt: Date;
@@ -57,12 +57,16 @@ class StudioController {
     return this.run("optimize", req, res);
   }
 
+  @Post("review")
+  reviewPhoto(@Req() req: Request, @Res() res: Response) {
+    return this.run("review", req, res);
+  }
   private async run(
     operation: UsageEvent["operation"],
     req: Request,
     res: Response,
   ) {
-    const analyzing = operation === "analyze";
+    const analyzing = operation === "analyze" || operation === "review";
     const { call = fetch, timeoutMs = 180000, record } = this.config;
     const key = analyzing ? this.config.visionKey : this.config.key;
     try {
@@ -79,6 +83,20 @@ class StudioController {
         (!params.brief || params.brief.mode === "original")
       )
         throw new Problem(400, "请选择智能优化或专业写真。");
+      if (
+        operation === "review" &&
+        (![1, 2].includes(req.body.attempt) ||
+          !validImage(req.body.reference, 5 * MB))
+      )
+        throw new Problem(400, "底片或评分轮次无效。");
+      if (operation === "optimize" && req.body.corrections !== undefined) {
+        if (
+          typeof req.body.corrections !== "string" ||
+          req.body.corrections.length > 600
+        )
+          throw new Problem(400, "修正建议无效。");
+        params.corrections = req.body.corrections;
+      }
       const now = Date.now();
       this.recent = this.recent.filter((t) => now - t < 60000);
       if (this.active >= 4 || this.recent.length >= 24)
@@ -94,11 +112,28 @@ class StudioController {
         const result =
           "makeup" in params
             ? { image: await edit(params, key, call, controller.signal) }
-            : operation === "optimize"
-              ? { image: await optimize(params, key, call, controller.signal) }
-              : {
-                  profile: await analyze(params, key, call, controller.signal),
-                };
+            : operation === "review"
+              ? {
+                  review: await review(
+                    params,
+                    req.body.reference,
+                    key,
+                    call,
+                    controller.signal,
+                  ),
+                }
+              : operation === "optimize"
+                ? {
+                    image: await optimize(params, key, call, controller.signal),
+                  }
+                : {
+                    profile: await analyze(
+                      params,
+                      key,
+                      call,
+                      controller.signal,
+                    ),
+                  };
         res.status(200).json(result);
       } catch (e) {
         const error = controller.signal.aborted
@@ -161,7 +196,7 @@ export async function createApp(config: Config) {
       return res.status(403).json({ error: "请从本站发起请求。" });
     if (!req.is("application/json"))
       return res.status(415).json({ error: "请求必须为 JSON。" });
-    const parser = /^\/api\/edit\/?$/i.test(req.path)
+    const parser = /^\/api\/(?:edit|review)\/?$/i.test(req.path)
       ? editParser
       : singleParser;
     parser(req, res, (err?: { status: number }) => {
